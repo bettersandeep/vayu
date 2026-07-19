@@ -11,6 +11,7 @@ import (
 	"github.com/datazip-inc/olake/destination"
 	"github.com/datazip-inc/olake/types"
 	"github.com/datazip-inc/olake/utils"
+	sentryutil "github.com/datazip-inc/olake/utils/sentry"
 )
 
 type CDCChange struct {
@@ -250,6 +251,8 @@ func generateThreadID(streamID, hash string) string {
 //   - map[string]*destination.WriterThread for multiple writers keyed by stream ID
 func handleWriterCleanup(ctx context.Context, cancel context.CancelFunc, err *error, writer any, threadID string, mtState *any, dedupInserts *bool) {
 	if r := recover(); r != nil {
+		// threadID embeds the stream ID (see generateThreadID)
+		sentryutil.CaptureError(fmt.Errorf("sync panic recovered: %v", r), map[string]string{"thread_id": threadID})
 		*err = utils.Ternary(*err == nil, fmt.Errorf("panic recovered: %v", r), fmt.Errorf("%s: panic recovered: %v", *err, r)).(error)
 	}
 

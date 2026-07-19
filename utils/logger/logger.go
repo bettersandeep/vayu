@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/datazip-inc/olake/constants"
+	sentryutil "github.com/datazip-inc/olake/utils/sentry"
 	"github.com/rs/zerolog"
 	"github.com/spf13/viper"
 	"gopkg.in/natefinch/lumberjack.v2"
@@ -55,12 +56,14 @@ func Error(v ...interface{}) {
 
 // Fatal writes record into os.stdout with log level ERROR and exits
 func Fatal(v ...interface{}) {
+	sentryutil.CaptureAndFlush(fmt.Errorf("%s", v...), nil)
 	logger.Fatal().Msgf("%s", v...)
 	os.Exit(1)
 }
 
 // Fatal writes record into os.stdout with log level ERROR
 func Fatalf(format string, v ...interface{}) {
+	sentryutil.CaptureAndFlush(fmt.Errorf(format, v...), nil)
 	logger.Fatal().Msgf(format, v...)
 	os.Exit(1)
 }
@@ -249,7 +252,7 @@ type ProcessOutputReader struct {
 	readinessPattern *regexp.Regexp
 	readinessCh      chan struct{}
 	readinessOnce    sync.Once
-	errorLines       sync.Map // map[string]string → procKey -> first error line
+	errorLines       sync.Map      // map[string]string → procKey -> first error line
 	doneCh           chan struct{} // closed when StartReading goroutine finishes draining
 }
 
