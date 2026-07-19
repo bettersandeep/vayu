@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"strconv"
@@ -208,10 +209,26 @@ func newIcebergClient(config *Config, partitionInfo []internal.PartitionInfo, th
 				inUse:      false,
 				releasedAt: time.Now(),
 			})
-			// If this was a bind error (EADDRINUSE), retry with the next available port
-			// This is necessary because port can collide with system ephemeral ports, which we can not detect/kill, so we skip
+			// If this was a bind error (EADDRINUSE), retry with the next available port.
+			// Check both the Go-level error string and the captured Java stderr.
+			// NOTE: Java prints "Picked up JAVA_TOOL_OPTIONS" to stderr before app code runs,
+			// so SetupAndStartProcess may capture that as stderrTail instead of the real bind error.
+			// We therefore also check whether the port is still occupied (bind verify) as a fallback.
 			errLower := strings.ToLower(err.Error())
-			if strings.Contains(errLower, "address in use") || strings.Contains(errLower, "failed to bind") || strings.Contains(errLower, "bindexception") || strings.Contains(errLower, "eaddrinuse") {
+			isBindError := strings.Contains(errLower, "address in use") ||
+				strings.Contains(errLower, "failed to bind") ||
+				strings.Contains(errLower, "bindexception") ||
+				strings.Contains(errLower, "eaddrinuse")
+			// Fallback: if process exited immediately and we can't bind the port, it's a bind conflict.
+			if !isBindError && strings.Contains(errLower, "exited before ready") {
+				if ln, lErr := net.Listen("tcp", fmt.Sprintf(":%d", port)); lErr != nil {
+					isBindError = true
+					logger.Warnf("Thread[%s]: Port %d confirmed occupied after early exit, retrying", threadID, port)
+				} else {
+					ln.Close()
+				}
+			}
+			if isBindError {
 				logger.Warnf("Thread[%s]: Port %d bind failed, retrying with next available port", threadID, port)
 				// advance the start port to the next one for the subsequent scan
 				nextStartPort = port + 1
@@ -326,17 +343,28 @@ func FindAvailablePort(threadID string, startPort int) (int, error) {
 					logger.Infof("Thread[%s]: Killed process %s that was using port %d", threadID, pid, p)
 					// Wait for the port to be released
 					time.Sleep(time.Second * 5)
-					return p, nil
+				} else {
+					logger.Warnf("Thread[%s]: Failed to kill process %s using port %d: %s", threadID, pid, p, killErr)
+					// Release the claim and mark cooldown, then continue scanning
+					portStatus.Store(p, &portState{
+						inUse:      false,
+						releasedAt: time.Now(),
+					})
+					continue
 				}
-				logger.Warnf("Thread[%s]: Failed to kill process %s using port %d: %s", threadID, pid, p, killErr)
-				// Release the claim and mark cooldown, then continue scanning
+			}
+			// Verify the port is actually bindable — ss/lsof can miss zombie processes.
+			// net.Listen is the ground truth: if the OS won't let us bind, the port is occupied.
+			if ln, err := net.Listen("tcp", fmt.Sprintf(":%d", p)); err != nil {
+				logger.Warnf("Thread[%s]: Port %d claimed but not bindable (%s), skipping", threadID, p, err)
 				portStatus.Store(p, &portState{
 					inUse:      false,
 					releasedAt: time.Now(),
 				})
 				continue
+			} else {
+				ln.Close()
 			}
-			// Return the port (either it was free, or we attempted to free it)
 			return p, nil
 		}
 	}
