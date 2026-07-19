@@ -12,6 +12,12 @@ import (
 	"github.com/spf13/cobra"
 )
 
+var dropReplicationSlot bool
+
+func init() {
+	checkCmd.Flags().BoolVar(&dropReplicationSlot, "drop-replication-slot", false, "Drop the configured replication slot instead of testing the connection (idempotent)")
+}
+
 // checkCmd represents the check command
 var checkCmd = &cobra.Command{
 	Use:   "check",
@@ -20,6 +26,10 @@ var checkCmd = &cobra.Command{
 		// If connector is not set, we are checking the destination
 		if destinationConfigPath == "not-set" && configPath == "not-set" {
 			return fmt.Errorf("no connector config or destination config provided")
+		}
+
+		if dropReplicationSlot && configPath == "not-set" {
+			return fmt.Errorf("--drop-replication-slot requires --config")
 		}
 
 		// check for destination config
@@ -50,6 +60,9 @@ var checkCmd = &cobra.Command{
 			}
 
 			if configPath != "not-set" {
+				if dropReplicationSlot {
+					return connector.DropReplicationSlot(cmd.Context())
+				}
 				return connector.Setup(cmd.Context())
 			}
 

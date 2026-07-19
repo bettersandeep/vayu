@@ -237,6 +237,21 @@ func mapSlotCreateError(err error, slotName string) error {
 	return fmt.Errorf("failed to create replication slot '%s': %s", slotName, err)
 }
 
+// mapSlotDropError translates pg_drop_replication_slot SQLSTATEs into
+// actionable messages.
+func mapSlotDropError(err error, slotName string) error {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		switch pgErr.Code {
+		case "42501": // insufficient_privilege
+			return fmt.Errorf("failed to drop replication slot '%s': user must be a superuser or the slot's owner (on RDS/Aurora grant the rds_replication role): %s", slotName, pgErr.Message)
+		case "55006": // object_in_use
+			return fmt.Errorf("replication slot '%s' is in use - cancel running syncs and retry: %s", slotName, pgErr.Message)
+		}
+	}
+	return fmt.Errorf("failed to drop replication slot '%s': %s", slotName, err)
+}
+
 // createReplicationSlot creates a pgoutput logical replication slot after
 // verifying the configured publication exists.
 func (p *Postgres) createReplicationSlot(ctx context.Context, conn *sqlx.DB, cdc *CDC) error {

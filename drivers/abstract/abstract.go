@@ -138,6 +138,16 @@ func (a *AbstractDriver) Setup(ctx context.Context) error {
 	return a.driver.Setup(ctx)
 }
 
+// DropReplicationSlot forwards to drivers implementing the optional slot-drop
+// interface (used by `check --drop-replication-slot`).
+func (a *AbstractDriver) DropReplicationSlot(ctx context.Context) error {
+	dropper, ok := a.driver.(interface{ DropReplicationSlot(context.Context) error })
+	if !ok {
+		return fmt.Errorf("driver %s does not support replication slot drop", a.driver.Type())
+	}
+	return dropper.DropReplicationSlot(ctx)
+}
+
 // Warnings forwards non-fatal notices from drivers that collect them during
 // Setup (optional interface); returns nil for drivers that don't.
 func (a *AbstractDriver) Warnings() []string {
