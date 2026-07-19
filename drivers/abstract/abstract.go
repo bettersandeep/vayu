@@ -20,6 +20,11 @@ type CDCChange struct {
 	Kind         string
 	Data         map[string]any
 	ExtraColumns map[string]any // Driver-specific CDC metadata (e.g., LSN, binlog position, resume token)
+	// Replayed marks a change inside a self-heal replay window: a re-delivery
+	// of data the destination may already have committed. Inserts flagged this
+	// way must dedupe (equality delete + write) even when the writer is in
+	// steady-state append mode, or replay would duplicate rows in upsert tables.
+	Replayed bool
 }
 
 type AbstractDriver struct { //nolint:gosec,revive

@@ -9,13 +9,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/datazip-inc/olake/constants"
 	"github.com/datazip-inc/olake/drivers/abstract"
 	"github.com/datazip-inc/olake/pkg/waljs"
 	"github.com/datazip-inc/olake/types"
 	"github.com/datazip-inc/olake/utils"
 	"github.com/datazip-inc/olake/utils/logger"
-	"github.com/jackc/pglogrepl"
+	sentryutil "github.com/datazip-inc/olake/utils/sentry"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jmoiron/sqlx"
 )
@@ -53,10 +52,27 @@ func (p *Postgres) PreCDC(ctx context.Context, streams []types.StreamInterface) 
 
 	globalState := p.state.GetGlobal()
 	if globalState == nil || globalState.State == nil {
-		p.state.SetGlobal(waljs.WALState{LSN: slot.CurrentLSN.String()})
-		p.state.ResetStreams()
-		if err := waljs.AdvanceLSN(ctx, p.client, p.cdcConfig.ReplicationSlot, slot.CurrentLSN.String()); err != nil {
-			return err
+		allStrictCDC := len(streams) > 0
+		for _, stream := range streams {
+			if stream.GetStream().SyncMode != types.STRICTCDC {
+				allStrictCDC = false
+				break
+			}
+		}
+		if allStrictCDC {
+			// CDC-only job: anchor at the slot's confirmed_flush instead of
+			// advancing to the current WAL position. There is no backfill to
+			// cover the window between slot creation and first run, so slot
+			// creation is the deterministic handoff point for any external
+			// historical load.
+			p.state.SetGlobal(waljs.WALState{LSN: slot.LSN.String()})
+			p.state.ResetStreams()
+		} else {
+			p.state.SetGlobal(waljs.WALState{LSN: slot.CurrentLSN.String()})
+			p.state.ResetStreams()
+			if err := waljs.AdvanceLSN(ctx, p.client, p.cdcConfig.ReplicationSlot, slot.CurrentLSN.String()); err != nil {
+				return err
+			}
 		}
 	}
 	p.streams = streams
@@ -70,66 +86,26 @@ func (p *Postgres) StreamChanges(ctx context.Context, _ int, metadataStates map[
 		return nil, fmt.Errorf("failed to unmarshal global state: %s", err)
 	}
 
-	var metadataCommittedLSN string
-	var finishedStreams []string
-
+	// Parse the destination witness: per-stream LSNs committed atomically with
+	// the data in Iceberg (olake_2pc). Streams with nil metadata never had a
+	// CDC record committed.
+	metadata := make(map[string]waljs.WALState, len(metadataStates))
 	for streamID, rawMtState := range metadataStates {
 		if rawMtState == nil {
-			// No previous CDC state for this stream (fresh run), skip recovery check.
 			continue
 		}
-		if stMtState, ok := rawMtState.(string); ok {
-			var mtState waljs.WALState
-			if err := json.Unmarshal([]byte(stMtState), &mtState); err != nil {
-				return nil, fmt.Errorf("failed to unmarshal metadata state: %s", err)
-			}
-
-			// Recovery is only needed when metadata is strictly AHEAD of state .
-			parsedMetaLSN, err := pglogrepl.ParseLSN(mtState.LSN)
-			if err != nil {
-				return nil, fmt.Errorf("failed to parse metadata LSN %q: %s", mtState.LSN, err)
-			}
-			parsedStateLSN, err := pglogrepl.ParseLSN(postgresGlobalState.LSN)
-			if err != nil {
-				return nil, fmt.Errorf("failed to parse global state LSN %q: %s", postgresGlobalState.LSN, err)
-			}
-			if parsedMetaLSN > parsedStateLSN {
-				// metadata ahead of state: genuine crash-recovery path
-				metadataCommittedLSN = mtState.LSN
-				finishedStreams = append(finishedStreams, streamID)
-			}
-			// state >= metadata: blank sync scenario — stream forward normally
-		} else {
+		stMtState, ok := rawMtState.(string)
+		if !ok {
 			return nil, fmt.Errorf("failed to typecast metadata state of type[%T] to string", rawMtState)
 		}
-	}
-
-	var remainingStreams []types.StreamInterface
-	// recoveryLSN is non-nil only when we need a bounded recovery sync; in the
-	// normal path it stays nil so NewReplicator uses the live IdentifySystem LSN.
-	var recoveryLSN *pglogrepl.LSN
-
-	if len(finishedStreams) > 0 {
-		// recovery sync required: read up to the LSN stored in the Iceberg metadata
-		parsed, err := pglogrepl.ParseLSN(metadataCommittedLSN)
-		if err != nil {
-			return nil, fmt.Errorf("failed to parse recovery LSN %q: %s", metadataCommittedLSN, err)
+		var mtState waljs.WALState
+		if err := json.Unmarshal([]byte(stMtState), &mtState); err != nil {
+			return nil, fmt.Errorf("failed to unmarshal metadata state: %s", err)
 		}
-		recoveryLSN = &parsed
-
-		finishedStreamSet := types.NewSet(finishedStreams...)
-		_ = utils.ForEach(p.streams, func(stream types.StreamInterface) error {
-			if exists := finishedStreamSet.Exists(stream.ID()); !exists {
-				logger.Infof("Running recovery sync for stream[%s]", stream.ID())
-				remainingStreams = append(remainingStreams, stream)
-			}
-			return nil
-		})
-	} else {
-		remainingStreams = p.streams
+		metadata[streamID] = mtState
 	}
 
-	config, err := p.prepareWALJSConfig(remainingStreams...)
+	config, err := p.prepareWALJSConfig(p.streams...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to prepare wal config: %s", err)
 	}
@@ -139,48 +115,59 @@ func (p *Postgres) StreamChanges(ctx context.Context, _ int, metadataStates map[
 		return nil, fmt.Errorf("failed to get slot position: %s", err)
 	}
 
-	replicator, err := waljs.NewReplicator(ctx, config, slot, recoveryLSN, p.dataTypeConverter)
+	replicator, err := waljs.NewReplicator(ctx, config, slot, p.dataTypeConverter)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create wal connection: %s", err)
 	}
 
 	// persist replicator for post cdc
 	p.replicator = replicator
+	socket := replicator.Socket()
 
-	// validateGlobalState ensures slot and state agree before WAL replay begins.
-	// Skip when remainingStreams is empty (all streams already committed in Iceberg), or
-	// when slot.confirmed_flush_lsn already equals the metadata-committed recovery LSN —
-	// the prior sync ack'd the slot but crashed before saving state, so all syncs were already committed
-	slotAtMetadataLSN := recoveryLSN != nil && slot.LSN == *recoveryLSN
-	if len(remainingStreams) > 0 && !slotAtMetadataLSN {
-		if err := validateGlobalState(postgresGlobalState, slot.LSN); err != nil {
-			return nil, fmt.Errorf("%s: invalid global state: %s", constants.ErrNonRetryable, err)
-		}
-	} else {
-		logger.Infof("all streams already committed in destination, skipping state LSN validation")
+	// Reconcile the three cursor witnesses instead of demanding strict
+	// state == confirmed_flush_lsn equality. Streaming always resumes from the
+	// slot's confirmed_flush position; the decision only controls replay
+	// dedup and how the disagreement is reported.
+	decision, err := reconcileCDCState(
+		postgresGlobalState,
+		slot.LSN,
+		serverIdentity{SystemID: socket.SystemID, Timeline: socket.Timeline},
+		metadata,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("failed to reconcile cdc state: %s", err)
 	}
+	applyHeal(decision, socket)
 
-	// choose replicator via factory based on OutputPlugin config (default wal2json)
 	err = p.replicator.StreamChanges(ctx, p.client, callback)
 	if err != nil {
 		return nil, err
 	}
 
-	// In recovery mode the replicator exits as soon as ClientXLogPos >= recoveryLSN,
-	// which means ClientXLogPos may overshoot (e.g. land on the next WAL boundary or a
-	// keepalive ServerWALEnd).  If we let that overshoot propagate, PostCDC will
-	// acknowledge the slot past the recovery target, permanently skipping any WAL
-	// records that fall between the target and the overshoot.
-	// Fix: pin ClientXLogPos to the exact recovery LSN so that both the Iceberg
-	// metadata state (returned here) and the PostCDC slot acknowledgement land on
-	// the same position that Iceberg already committed.
-	if recoveryLSN != nil {
-		p.replicator.Socket().ClientXLogPos = *recoveryLSN
-		return waljs.WALState{LSN: metadataCommittedLSN}, nil
-	}
+	return waljs.WALState{
+		LSN:      socket.ClientXLogPos.String(),
+		SystemID: socket.SystemID,
+		Timeline: socket.Timeline,
+	}, nil
+}
 
-	finalLSN := p.replicator.Socket().ClientXLogPos.String()
-	return waljs.WALState{LSN: finalLSN}, nil
+// applyHeal reports a self-heal decision (job log + Sentry, tagged with the
+// mismatch type) and arms the replay window on the socket. Heals are loud by
+// design: a silent correction would hide the one time it papers over a real
+// problem.
+func applyHeal(decision reconcileDecision, socket *waljs.Socket) {
+	if decision.Heal == healNone {
+		return
+	}
+	if decision.Heal == healReplay {
+		socket.ReplayUntil = decision.ReplayUntil
+	}
+	msg := fmt.Sprintf("cdc self-heal [%s]: %s", decision.Heal, decision.Detail)
+	for streamID, window := range decision.LostWindows {
+		msg += fmt.Sprintf("; stream[%s] lost window %s", streamID, window)
+	}
+	logger.Warn(msg)
+	sentryutil.CaptureError(fmt.Errorf("%s", msg), map[string]string{"mismatch_type": string(decision.Heal)})
 }
 
 func (p *Postgres) PostCDC(ctx context.Context, _ int) error {
@@ -193,15 +180,17 @@ func (p *Postgres) PostCDC(ctx context.Context, _ int) error {
 		return ctx.Err()
 	default:
 		socket := p.replicator.Socket()
-		finalLSN := socket.ClientXLogPos.String()
-		// Acknowledge the replication slot BEFORE writing the state file.
-		// If the ack fails the state stays at its old value, so both the slot and
-		// the state file remain consistent and the next run can simply retry.
-		if err := waljs.AcknowledgeLSN(ctx, p.client, socket, false); err != nil {
-			return err
-		}
-		p.state.SetGlobal(waljs.WALState{LSN: finalLSN})
-		return nil
+		// Persist state BEFORE acknowledging the slot: a crash between the two
+		// leaves state ahead of the slot, which the next run replays safely
+		// (re-deliveries dedupe on _olake_id). The reverse order left the slot
+		// ahead of state, which needs the Iceberg witness to prove no data was
+		// skipped.
+		p.state.SetGlobal(waljs.WALState{
+			LSN:      socket.ClientXLogPos.String(),
+			SystemID: socket.SystemID,
+			Timeline: socket.Timeline,
+		})
+		return waljs.AcknowledgeLSN(ctx, p.client, socket, false)
 	}
 }
 
@@ -307,20 +296,3 @@ func validateReplicationSlot(ctx context.Context, conn *sqlx.DB, slotName string
 	return nil
 }
 
-func validateGlobalState(postgresGlobalState waljs.WALState, confirmedFlushLSN pglogrepl.LSN) error {
-	// global state exist check for cursor and cursor mismatch
-	if postgresGlobalState.LSN == "" {
-		return fmt.Errorf("%w: lsn is empty, please proceed with clear destination", constants.ErrNonRetryable)
-	} else {
-		parsed, err := pglogrepl.ParseLSN(postgresGlobalState.LSN)
-		if err != nil {
-			return fmt.Errorf("failed to parse stored lsn[%s]: %s", postgresGlobalState.LSN, err)
-		}
-		// failing sync when lsn mismatch found (from state and confirmed flush lsn), as otherwise on backfill, duplication of data will occur
-		// suggesting to proceed with clear destination
-		if parsed != confirmedFlushLSN {
-			return fmt.Errorf("%w: lsn mismatch, please proceed with clear destination. lsn saved in state [%s] current lsn [%s]", constants.ErrNonRetryable, parsed, confirmedFlushLSN)
-		}
-	}
-	return nil
-}

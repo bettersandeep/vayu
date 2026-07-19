@@ -876,22 +876,23 @@ func (cfg *IntegrationTest) testIceberg2PCCDCRecovery(
 		},
 		{
 			// Simulate 2PC failure: restore state to pre-insert checkpoint, insert a
-			// second record, run sync. The driver recovers: it advances state to the
-			// committed metadata LSN by making a bounded sync.
-			// expectedRowCountByOpType=1 because no new data lands in Iceberg here,
-			// as it just recovers the sync from state -> metadata LSN.
+			// second record, run sync. The reconciliation classifier sees the slot
+			// (and Iceberg metadata) ahead of the restored state, heals as
+			// stale_state by adopting the slot position, and streams forward
+			// normally - so insert_2pc lands in this same run without duplicating
+			// the row committed before the simulated crash.
 			name:                     "CDC - Recovery Sync",
 			operation:                "insert_2pc",
 			useState:                 true,
 			opSymbol:                 "c",
 			expected:                 cfg.ExpectedData,
 			verifyNoDuplicates:       true,
-			expectedRowCountByOpType: int64(utils.Ternary(cfg.TestConfig.Driver == string(constants.Kafka), 11, 1).(int)),
+			expectedRowCountByOpType: int64(utils.Ternary(cfg.TestConfig.Driver == string(constants.Kafka), 11, 2).(int)),
 			preSetupCommands:         utils.Ternary(cfg.TestConfig.Driver == string(constants.Kafka), []string{}, []string{restoreStateFileCommand(cfg.TestConfig)}).([]string),
 		},
 		{
-			// After the recovery sync advanced state to the committed metadata LSN,
-			// a normal sync should see both the original insert and insert_2pc rows.
+			// A follow-up normal sync must be a no-op on the healed cursor: both
+			// rows still present exactly once.
 			name:                     "CDC - Post Recovery Sync",
 			useState:                 true,
 			opSymbol:                 "c",

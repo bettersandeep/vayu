@@ -25,6 +25,13 @@ type Config struct {
 
 type WALState struct {
 	LSN string `json:"lsn"`
+	// SystemID and Timeline identify the Postgres cluster and WAL history line
+	// the LSN belongs to (from IDENTIFY_SYSTEM). LSNs are byte offsets in one
+	// cluster's WAL; comparing them across a different system identifier or a
+	// timeline fork is meaningless. Empty values mean the state was recorded
+	// before identity stamping and are treated as matching the current server.
+	SystemID string `json:"system_identifier,omitempty"`
+	Timeline int32  `json:"timeline,omitempty"`
 }
 
 func (s *WALState) IsEmpty() bool {

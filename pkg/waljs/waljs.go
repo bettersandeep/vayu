@@ -102,7 +102,7 @@ func (w *wal2jsonReplicator) StreamChanges(ctx context.Context, db *sqlx.DB, cal
 					return fmt.Errorf("failed to parse XLogData: %s", err)
 				}
 				// Process change with the provided callback.
-				nextLSN, records, err := w.socket.changeFilter.FilterWalJsChange(ctx, xld.WALData, callback)
+				nextLSN, records, err := w.socket.changeFilter.FilterWalJsChange(ctx, xld.WALData, w.socket.ReplayUntil, callback)
 				if err != nil {
 					return fmt.Errorf("failed to filter change: %s", err)
 				}

@@ -201,6 +201,7 @@ func (p *pgoutputReplicator) emitInsert(ctx context.Context, m *pglogrepl.Insert
 		Kind:         "insert",
 		Data:         values,
 		ExtraColumns: map[string]any{CDCLSN: p.socket.ClientXLogPos.String()},
+		Replayed:     p.socket.ClientXLogPos <= p.socket.ReplayUntil,
 	})
 }
 
