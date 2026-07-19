@@ -148,6 +148,7 @@ func mergeCatalogs(oldCatalog, newCatalog *Catalog) *Catalog {
 			newStream.Stream.CursorField = oldStream.Stream.CursorField
 			newStream.Stream.DestinationDatabase = oldStream.Stream.DestinationDatabase
 			newStream.Stream.DestinationTable = oldStream.Stream.DestinationTable
+			newStream.Stream.DestinationKeyColumns = oldStream.Stream.DestinationKeyColumns
 			return nil
 		}
 
@@ -317,6 +318,7 @@ func GetStreamsDelta(oldStreams, newStreams *Catalog) *Catalog {
 					(oldStream.Stream.SyncMode != newStream.Stream.SyncMode) ||
 					(oldStream.Stream.DestinationDatabase != newStream.Stream.DestinationDatabase) ||
 					(oldStream.Stream.DestinationTable != newStream.Stream.DestinationTable) ||
+					!reflect.DeepEqual(oldStream.Stream.DestinationKeyColumns, newStream.Stream.DestinationKeyColumns) ||
 					cursorDelta
 			}()
 

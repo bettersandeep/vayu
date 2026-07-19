@@ -22,6 +22,9 @@ type Stream struct {
 	SupportedSyncModes *Set[SyncMode] `json:"supported_sync_modes,omitempty"`
 	// Primary key if available
 	SourceDefinedPrimaryKey *Set[string] `json:"source_defined_primary_key,omitempty"`
+	// User-overridden destination key columns; when set, used instead of SourceDefinedPrimaryKey
+	// for _olake_id computation. Populated from the UI destination_key_columns field.
+	DestinationKeyColumns []string `json:"destination_key_columns,omitempty"`
 	// Available cursor fields supported by driver
 	AvailableCursorFields *Set[string] `json:"available_cursor_fields,omitempty"`
 	// Input of JSON Schema from Client to be parsed by driver
@@ -74,6 +77,16 @@ func (s *Stream) WithPrimaryKey(keys ...string) *Stream {
 	}
 
 	return s
+}
+
+// EffectiveKeyColumns returns the columns to use for _olake_id computation.
+// If the user has set DestinationKeyColumns via the UI, those are used.
+// Otherwise falls back to SourceDefinedPrimaryKey (source-discovered PK).
+func (s *Stream) EffectiveKeyColumns() []string {
+	if len(s.DestinationKeyColumns) > 0 {
+		return s.DestinationKeyColumns
+	}
+	return s.SourceDefinedPrimaryKey.Array()
 }
 
 func (s *Stream) WithCursorField(columns ...string) *Stream {

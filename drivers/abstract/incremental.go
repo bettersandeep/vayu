@@ -132,7 +132,7 @@ func (a *AbstractDriver) Incremental(mainCtx context.Context, pool *destination.
 			return a.driver.StreamIncrementalChanges(incrementalCtx, stream, func(ctx context.Context, record map[string]any) error {
 				maxPrimaryCursorValue, maxSecondaryCursorValue = a.getMaxIncrementCursorFromData(primaryCursor, secondaryCursor, maxPrimaryCursorValue, maxSecondaryCursorValue, record)
 				olakeColumns := map[string]any{
-					constants.OlakeID:        utils.GetKeysHash(record, stream.GetStream().SourceDefinedPrimaryKey.Array()...),
+					constants.OlakeID:        utils.GetKeysHash(record, stream.GetStream().EffectiveKeyColumns()...),
 					constants.OpType:         "u",
 					constants.OlakeTimestamp: time.Now().UTC(),
 				}

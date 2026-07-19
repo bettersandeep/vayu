@@ -133,7 +133,7 @@ func (a *AbstractDriver) streamChanges(mainCtx context.Context, pool *destinatio
 	finalMetadataState, err = a.driver.StreamChanges(cdcCtx, streamIndex, metadataStates, func(ctx context.Context, change CDCChange) error {
 		writer := writers[change.Stream.ID()]
 		olakeColumns := map[string]any{
-			constants.OlakeID:        utils.GetKeysHash(change.Data, change.Stream.GetStream().SourceDefinedPrimaryKey.Array()...),
+			constants.OlakeID:        utils.GetKeysHash(change.Data, change.Stream.GetStream().EffectiveKeyColumns()...),
 			constants.OpType:         mapChangeKindToOperationType(change.Kind),
 			constants.CdcTimestamp:   change.Timestamp,
 			constants.OlakeTimestamp: time.Now().UTC(),
