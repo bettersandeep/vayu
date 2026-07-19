@@ -12,12 +12,6 @@ import (
 	"github.com/spf13/cobra"
 )
 
-var dropReplicationSlot bool
-
-func init() {
-	checkCmd.Flags().BoolVar(&dropReplicationSlot, "drop-replication-slot", false, "Drop the configured replication slot instead of testing the connection (idempotent)")
-}
-
 // checkCmd represents the check command
 var checkCmd = &cobra.Command{
 	Use:   "check",
