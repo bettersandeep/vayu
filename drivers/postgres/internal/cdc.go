@@ -143,9 +143,17 @@ func (p *Postgres) StreamChanges(ctx context.Context, _ int, metadataStates map[
 	// persist replicator for post cdc
 	p.replicator = replicator
 
-	// validate global state (might got invalid during full load)
-	if err := validateGlobalState(postgresGlobalState, slot.LSN); err != nil {
-		return nil, fmt.Errorf("%s: invalid global state: %s", constants.ErrNonRetryable, err)
+	// validateGlobalState ensures slot and state agree before WAL replay begins.
+	// Skip when remainingStreams is empty (all streams already committed in Iceberg), or
+	// when slot.confirmed_flush_lsn already equals the metadata-committed recovery LSN —
+	// the prior sync ack'd the slot but crashed before saving state, so all syncs were already committed
+	slotAtMetadataLSN := recoveryLSN != nil && slot.LSN == *recoveryLSN
+	if len(remainingStreams) > 0 && !slotAtMetadataLSN {
+		if err := validateGlobalState(postgresGlobalState, slot.LSN); err != nil {
+			return nil, fmt.Errorf("%s: invalid global state: %s", constants.ErrNonRetryable, err)
+		}
+	} else {
+		logger.Infof("all streams already committed in destination, skipping state LSN validation")
 	}
 
 	// choose replicator via factory based on OutputPlugin config (default wal2json)

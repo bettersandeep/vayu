@@ -36,7 +36,6 @@ import org.apache.iceberg.io.InputFile;
 import org.apache.iceberg.io.WriteResult;
 import org.apache.iceberg.parquet.ParquetUtil;
 import org.apache.iceberg.util.Pair;
-import org.eclipse.microprofile.config.inject.ConfigProperty;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -48,7 +47,6 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import io.debezium.server.iceberg.rpc.RecordIngest.ArrowPayload;
 import jakarta.enterprise.context.Dependent;
-import jakarta.inject.Inject;
 
 /**
  * Wrapper to perform operations on iceberg tables
@@ -68,13 +66,14 @@ public class IcebergTableOperator {
     writerFactory2 = new IcebergTableWriterFactory();
     writerFactory2.keepDeletes = true;
     writerFactory2.upsert = upsert_records;
-    allowFieldAddition = true;
-    upsert = upsert_records;
-    cdcOpField = "_op_type";
-    cdcSourceTsMsField = "_cdc_timestamp";
+    this.allowFieldAddition = true;
+    this.upsert = upsert_records;
+    this.cdcOpField = "_op_type";
+    this.cdcSourceTsMsField = "_cdc_timestamp";
   }
 
-  static final ImmutableMap<Operation, Integer> CDC_OPERATION_PRIORITY = ImmutableMap.of(Operation.INSERT, 1,
+  static final ImmutableMap<Operation, Integer> CDC_OPERATION_PRIORITY = ImmutableMap.of(
+      Operation.INSERT, 1, Operation.CREATE, 1,
       Operation.READ, 2, Operation.UPDATE, 3, Operation.DELETE, 4);
   private static final Logger LOGGER = LoggerFactory.getLogger(IcebergTableOperator.class);
   private static final ObjectMapper mapper = new ObjectMapper();
@@ -82,20 +81,15 @@ public class IcebergTableOperator {
   private static final String STATE_KEY_2PC = "olake_2pc";
   private static final String STATE_FIELD_LATEST_THREAD_ID = "id";
   private static final String STATE_FIELD_FULL_REFRESH_COMMITTED_IDS = "full_refresh_committed_ids";
+  private static final String STATE_FIELD_DEDUP_INSERTS = "dedup_inserts";
 
 
-  @ConfigProperty(name = "debezium.sink.iceberg.upsert-dedup-column", defaultValue = "_cdc_timestamp")
+  // Fields are plain (no @ConfigProperty) because each operator instance lives
+  // inside a shared JVM and may have different upsert/identifier flags. The
+  // OlakeRowsIngester/OlakeArrowIngester construct each operator explicitly.
   String cdcSourceTsMsField;
-  @ConfigProperty(name = "debezium.sink.iceberg.upsert-op-field", defaultValue = "_op_type")
   String cdcOpField;
-  @ConfigProperty(name = "debezium.sink.iceberg.allow-field-addition", defaultValue = "true")
   boolean allowFieldAddition;
-  @ConfigProperty(name = "debezium.sink.iceberg.create-identifier-fields", defaultValue = "true")
-  boolean createIdentifierFields;
-  @Inject
-  IcebergTableWriterFactory writerFactory;
-
-  @ConfigProperty(name = "debezium.sink.iceberg.upsert", defaultValue = "true")
   boolean upsert;
   /**
    * If given schema contains new fields compared to target table schema then it
@@ -107,7 +101,7 @@ public class IcebergTableOperator {
    * @param icebergTable
    * @param newSchema
    */
-  public void applyFieldAddition(Table icebergTable, Schema newSchema) {
+  public void applyFieldAddition(Table icebergTable, Schema newSchema, boolean createIdentifierFields) {
     icebergTable.refresh(); // for safe case
     UpdateSchema us = icebergTable.updateSchema().unionByNameWith(newSchema);
     if (createIdentifierFields) {
@@ -121,6 +115,7 @@ public class IcebergTableOperator {
       us.commit();
     }
   }
+
   /**
    * Commits data files for a specific thread
    * 
@@ -268,8 +263,23 @@ public class IcebergTableOperator {
       writer = writerFactory2.create(icebergTable);
     }
     try {
+      io.grpc.Context grpcContext = io.grpc.Context.current();
       for (RecordWrapper record : events) {
+        // Cooperative cancel: check on every record to stop processing early if client disconnects
+        if (grpcContext.isCancelled()) {
+          LOGGER.warn("Thread {}: cancellation observed mid-batch, discarding partial writer", threadID);
+          return;
+        }
         try{
+          // Normalise _op_type "i" → "c" before routing to any writer.
+          //   - Delta writers (upsert=true):  op() == INSERT, field == "i" → both would work
+          //   - Append writers (upsert=false, AppendMode/backfill): op() == READ, field == "i"
+          //     → op()-based check misses these entirely
+          // op() on RecordWrapper is immutable, so delta writers still see Operation.INSERT
+          // and correctly fire the equality-delete path in BaseDeltaTaskWriter.
+          if ("i".equals(record.getField("_op_type"))) {
+            record.setField("_op_type", "c");
+          }
            writer.write(record);
         }catch (Exception ex) {
           LOGGER.error("Failed to write data: {}, exception: {}", record,ex);
@@ -457,6 +467,7 @@ public class IcebergTableOperator {
               }
           } else {
               // No payload => backfill/snapshot style: append threadId to full_refresh_committed_ids
+              // and mark that the first CDC sync must use equality deletes (overlap window open).
               com.fasterxml.jackson.databind.node.ArrayNode committedIds;
               if (rootNode.has(STATE_FIELD_FULL_REFRESH_COMMITTED_IDS) && rootNode.get(STATE_FIELD_FULL_REFRESH_COMMITTED_IDS).isArray()) {
                   committedIds = (com.fasterxml.jackson.databind.node.ArrayNode) rootNode.get(STATE_FIELD_FULL_REFRESH_COMMITTED_IDS);
@@ -464,6 +475,7 @@ public class IcebergTableOperator {
                   committedIds = rootNode.putArray(STATE_FIELD_FULL_REFRESH_COMMITTED_IDS);
               }
               committedIds.add(threadId);
+              rootNode.put(STATE_FIELD_DEDUP_INSERTS, true);
           }
 
           updateProperties.set(STATE_KEY_2PC, mapper.writeValueAsString(rootNode));

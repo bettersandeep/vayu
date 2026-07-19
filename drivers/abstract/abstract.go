@@ -59,21 +59,31 @@ func (a *AbstractDriver) Type() string {
 	return a.driver.Type()
 }
 
-func (a *AbstractDriver) Discover(ctx context.Context, maxDiscoverThreads int) ([]*types.Stream, error) {
-	// set max connections, uses maxDiscoverThreads if discover command is used
+func (a *AbstractDriver) Discover(ctx context.Context, maxDiscoverThreads int, isSync bool) ([]*types.Stream, error) {
+	streams, err := a.driver.GetStreamNames(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get stream names: %s", err)
+	}
+
+	// During sync, skip ProduceSchema entirely streams.json already holds
+	// the full schema from discover run. GetStreamNames still runs
+	// above because S3 uses it to populate discoveredFiles (needed for chunking
+	// and incremental sync). Returning nil signals classifyStreams to skip
+	// source-side validation and trust the catalog directly.
+	if isSync {
+		return nil, nil
+	}
+
+	// Set max connections for the ProduceSchema
 	if maxDiscoverThreads > 0 {
 		a.GlobalConnGroup = utils.NewCGroupWithLimit(ctx, maxDiscoverThreads)
 	} else if a.driver.MaxConnections() > 0 {
 		a.GlobalConnGroup = utils.NewCGroupWithLimit(ctx, a.driver.MaxConnections())
 	}
 
-	streams, err := a.driver.GetStreamNames(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get stream names: %s", err)
-	}
 	var streamMap sync.Map
 
-	utils.ConcurrentInGroupWithRetry(a.GlobalConnGroup, streams, a.driver.MaxRetries(), func(ctx context.Context, _ int, stream string) error {
+	utils.ConcurrentInGroupWithRetry(a.GlobalConnGroup, streams, a.driver.MaxRetries(), func(ctx context.Context, _ int, stream types.StreamID) error {
 		streamSchema, err := a.driver.ProduceSchema(ctx, stream) // use conn group context which is discoverCtx
 		if err != nil {
 			return fmt.Errorf("%w: failed to produce schema for stream %s: %s", constants.ErrNonRetryable, stream, err)
@@ -237,7 +247,7 @@ func generateThreadID(streamID, hash string) string {
 // The writer parameter can be either:
 //   - *destination.WriterThread for a single writer
 //   - map[string]*destination.WriterThread for multiple writers keyed by stream ID
-func handleWriterCleanup(ctx context.Context, cancel context.CancelFunc, err *error, writer any, threadID string, mtState *any) {
+func handleWriterCleanup(ctx context.Context, cancel context.CancelFunc, err *error, writer any, threadID string, mtState *any, dedupInserts *bool) {
 	if r := recover(); r != nil {
 		*err = utils.Ternary(*err == nil, fmt.Errorf("panic recovered: %v", r), fmt.Errorf("%s: panic recovered: %v", *err, r)).(error)
 	}
@@ -249,10 +259,13 @@ func handleWriterCleanup(ctx context.Context, cancel context.CancelFunc, err *er
 	var metadataState any
 	var closeErr error
 	if mtState != nil {
-		metadataState, closeErr = types.SetMetadataState(*mtState, threadID)
-		if closeErr != nil {
-			closeErr = fmt.Errorf("failed to set metadata state: %s", closeErr)
+		ms, setErr := types.SetMetadataState(*mtState, threadID)
+		if setErr != nil {
+			closeErr = fmt.Errorf("failed to set metadata state: %s", setErr)
+			cancel()
 		}
+		types.SetDedupInserts(ms, dedupInserts)
+		metadataState = ms
 	}
 
 	switch w := writer.(type) {

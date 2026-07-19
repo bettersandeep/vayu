@@ -134,43 +134,61 @@ func PostgresBlockSizeQuery() string {
 	return `SHOW block_size`
 }
 
-// PostgresPartitionPages returns total relpages for each partition and the parent table.
-// This can be used to dynamically adjust chunk sizes based on partition distribution.
-func PostgresPartitionPages(stream types.StreamInterface) string {
+// PostgresServerVersionNum returns the server version as an integer (e.g. PG 14.5 → 140005).
+func PostgresServerVersionNum() string {
+	return `SELECT current_setting('server_version_num')::int`
+}
+
+// PostgresPartitionPagesPG12 returns leaf-partition page counts using pg_partition_tree (PG 12+).
+// Intermediate partitions are excluded via isleaf=true; works for any partition depth.
+func PostgresPartitionPagesPG12(stream types.StreamInterface) string {
 	return fmt.Sprintf(`
-        WITH parent AS (
-            SELECT c.oid AS parent_oid
-            FROM pg_class c
-            JOIN pg_namespace n ON n.oid = c.relnamespace
-            WHERE n.nspname = '%s'
-                AND c.relname = '%s'
-        ),
-        partitions AS (
-            SELECT
-                child.relname AS name,
-                CEIL(1.05 * (pg_relation_size(child.oid) / current_setting('block_size')::int)) AS pages
-            FROM pg_inherits i
-            JOIN pg_class child ON child.oid = i.inhrelid
-            JOIN parent p ON p.parent_oid = i.inhparent
-            
-            UNION ALL
-            
-            SELECT
-                c.relname AS name,
-                CEIL(1.05 * (pg_relation_size(c.oid) / current_setting('block_size')::int)) AS pages
-            FROM pg_class c
-            JOIN pg_namespace n ON n.oid = c.relnamespace
-            WHERE n.nspname = '%s'
-                AND c.relname = '%s'
-        )
-        SELECT 
-            name, 
-            pages 
-        FROM partitions 
+        SELECT
+            pt.relid::text AS name,
+            CEIL(1.05 * (pg_relation_size(pt.relid::oid) / current_setting('block_size')::int))::bigint AS pages
+        FROM pg_partition_tree('%s.%s') pt
+        WHERE pt.isleaf = true
         ORDER BY pages DESC;
     `,
 		stream.Namespace(),
 		stream.Name(),
+	)
+}
+
+// TODO:check this query might be more optimized for performance
+// PostgresPartitionPages returns leaf-partition page counts using a recursive CTE over
+// pg_inherits. Works on all Postgres versions (10+); used as fallback for PG < 12.
+func PostgresPartitionPages(stream types.StreamInterface) string {
+	return fmt.Sprintf(`
+        WITH RECURSIVE partition_tree AS (
+            SELECT
+                c.oid,
+                c.relname AS name,
+                CEIL(1.05 * (pg_relation_size(c.oid) / current_setting('block_size')::int))::bigint AS pages
+            FROM pg_class c
+            JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = '%s'
+                AND c.relname = '%s'
+
+            UNION ALL
+
+            SELECT
+                child.oid,
+                child.relname AS name,
+                CEIL(1.05 * (pg_relation_size(child.oid) / current_setting('block_size')::int))::bigint AS pages
+            FROM pg_inherits i
+            JOIN pg_class child ON child.oid = i.inhrelid
+            JOIN partition_tree pt ON pt.oid = i.inhparent
+        )
+        SELECT
+            name,
+            pages
+        FROM partition_tree
+        WHERE NOT EXISTS (
+            SELECT 1 FROM pg_inherits WHERE inhparent = partition_tree.oid
+        )
+        ORDER BY pages DESC;
+    `,
 		stream.Namespace(),
 		stream.Name(),
 	)
@@ -426,15 +444,53 @@ func MySQLPrimaryKeyQuery() string {
 	`
 }
 
-// MySQLTableRowStatsQuery returns the query to fetch the estimated row count and average row size of a table in MySQL
-func MySQLTableRowStatsQuery() string {
+// MySQLTableStatsQuery returns the query to fetch the estimated row count and average row size of a table in MySQL
+func MySQLTableStatsQuery() string {
 	return `
 		SELECT TABLE_ROWS,
-		CEIL(data_length / NULLIF(table_rows, 0)) AS avg_row_bytes
+		CEIL(data_length / NULLIF(table_rows, 0)) AS avg_row_bytes,
+		DATA_LENGTH
 		FROM INFORMATION_SCHEMA.TABLES
 		WHERE TABLE_SCHEMA = DATABASE()
 		AND TABLE_NAME = ?
 	`
+}
+
+// MySQLColumnStatsQuery returns a query that fetches the DATA_TYPE, CHARACTER_MAXIMUM_LENGTH and Collation type of a column in MySQL.
+func MySQLColumnStatsQuery() string {
+	return `
+	SELECT DATA_TYPE, CHARACTER_MAXIMUM_LENGTH, COALESCE(COLLATION_NAME, '')
+	FROM INFORMATION_SCHEMA.COLUMNS
+	WHERE TABLE_SCHEMA = DATABASE()
+	  AND TABLE_NAME = ?
+	  AND COLUMN_NAME = ?
+	LIMIT 1;
+	`
+}
+
+func MySQLDistinctAlignedPKValuesWithCollationQuery(stream types.StreamInterface, pkColumn string, bounds []string, columnCollationType string, minValPadded string, maxValPadded string) (string, []any) {
+	quotedCol := QuoteIdentifier(pkColumn, constants.MySQL)
+	quotedTable := QuoteTable(stream.Namespace(), stream.Name(), constants.MySQL)
+
+	firstAtOrAfter := fmt.Sprintf(`(SELECT %s FROM %s WHERE %s >= ? ORDER BY %s ASC LIMIT 1)`, quotedCol, quotedTable, quotedCol, quotedCol)
+
+	unionParts := make([]string, 0, len(bounds))
+	args := make([]any, 0, len(bounds)+2)
+
+	for _, v := range bounds {
+		unionParts = append(unionParts, fmt.Sprintf("SELECT %s AS actual_pk", firstAtOrAfter))
+		args = append(args, v)
+	}
+
+	args = append(args, minValPadded, maxValPadded)
+
+	query := fmt.Sprintf(`
+		SELECT DISTINCT actual_pk COLLATE %s AS val
+		FROM (%s) AS aligned
+			WHERE actual_pk COLLATE %s >= ? AND actual_pk COLLATE %s <= ? ORDER BY val
+	`, columnCollationType, strings.Join(unionParts, " UNION ALL "), columnCollationType, columnCollationType)
+
+	return query, args
 }
 
 // MySQLTableExistsQuery returns the query to check if a table has any rows using EXISTS
@@ -604,6 +660,50 @@ func MSSQLPhysLocNextChunkEndQuery(stream types.StreamInterface, chunkSize int64
 	`, quotedTable, chunkSize)
 }
 
+// MSSQLIAMWalkQuery returns a streaming IAM-walk page list for a table:
+// (file_id, page_id) from sys.dm_db_database_page_allocations in LIMITED mode.
+// Params: @p1 = object_id. Requires VIEW DATABASE STATE; SQL Server 2012+;
+// blocked on Azure SQL DB/MI.
+func MSSQLIAMWalkQuery() string {
+	return `
+		SELECT
+			allocated_page_file_id AS file_id,
+			allocated_page_page_id AS page_id
+		FROM sys.dm_db_database_page_allocations(
+			DB_ID(),
+			@p1,
+			NULL,
+			NULL,
+			'LIMITED'
+		)
+		WHERE is_allocated         = 1
+		  AND is_iam_page          = 0
+		  AND index_id             IN (0, 1)
+		  AND allocation_unit_type = 1
+	`
+}
+
+// MSSQLObjectIDQuery returns the query to resolve a fully qualified
+// schema + table name to its object_id using QUOTENAME for safety.
+// Parameters: @p1 = schema name, @p2 = table name
+func MSSQLObjectIDQuery() string {
+	return "SELECT OBJECT_ID(QUOTENAME(@p1) + '.' + QUOTENAME(@p2))"
+}
+
+// MSSQLIAMWalkServerPropertiesQuery returns the query used by the IAM walk
+// capability probe to fetch server major version and engine edition.
+func MSSQLIAMWalkServerPropertiesQuery() string {
+	return "SELECT CAST(SERVERPROPERTY('ProductMajorVersion') AS INT), CAST(SERVERPROPERTY('EngineEdition') AS INT)"
+}
+
+// MSSQLIAMWalkPermissionQuery returns a query that evaluates
+// sys.dm_db_database_page_allocations without returning any rows.
+// Failure indicates the login likely lacks VIEW DATABASE STATE or the DMF
+// is blocked by the platform (Azure SQL DB/MI).
+func MSSQLIAMWalkPermissionQuery() string {
+	return "SELECT TOP 0 1 FROM sys.dm_db_database_page_allocations(DB_ID(), OBJECT_ID('sys.objects'), NULL, NULL, 'LIMITED')"
+}
+
 // MSSQLCDCSupportQuery returns the query to check if CDC is enabled for the current database
 func MSSQLCDCSupportQuery() string {
 	return `
@@ -611,6 +711,15 @@ func MSSQLCDCSupportQuery() string {
 		FROM sys.databases
 		WHERE name = DB_NAME()
 	`
+}
+
+// MSSQLIsReadReplicaQuery returns SQL that yields whether the current database
+// is read-only based on DATABASEPROPERTYEX Updateability.
+func MSSQLIsReadReplicaQuery() string {
+	return `SELECT CAST(CASE
+		WHEN DATABASEPROPERTYEX(DB_NAME(), 'Updateability') = N'READ_ONLY' THEN 1
+		ELSE 0
+	END AS BIT)`
 }
 
 // TODO: check about `sys.fn_cdc_get_min_lsn`
@@ -890,7 +999,7 @@ func MSSQLPhysLocChunkScanQuery(stream types.StreamInterface, chunk types.Chunk,
 		chunkCond = fmt.Sprintf("(%s) AND (%s)", chunkCond, filter)
 	}
 
-	return fmt.Sprintf("SELECT * FROM %s WITH (READPAST) WHERE %s ORDER BY %%%%physloc%%%%", tableName, chunkCond)
+	return fmt.Sprintf("SELECT * FROM %s WITH (READPAST) WHERE %s", tableName, chunkCond)
 }
 
 // buildChunkConditionMSSQL builds a WHERE condition for scanning a chunk in MSSQL.
@@ -927,6 +1036,20 @@ func MSSQLTableRowStatsQuery() string {
 		AND s.name = @p1
 		AND t.name = @p2
 	`
+}
+
+// MSSQLPKSampleBoundaryQuery returns a query that uses TABLESAMPLE SYSTEM to
+// sample a percentage of rows and return sorted primary-key boundary values.
+func MSSQLPKSampleBoundaryQuery(stream types.StreamInterface, pkCols []string, samplePercent float64) string {
+	quotedCols := QuoteColumns(pkCols, constants.MSSQL)
+	quotedTable := QuoteTable(stream.Namespace(), stream.Name(), constants.MSSQL)
+	selectExpr := buildMSSQLConcat(quotedCols)
+	orderBy := strings.Join(quotedCols, ", ")
+	return fmt.Sprintf(`
+		SELECT %s
+		FROM %s TABLESAMPLE SYSTEM (%.6f PERCENT) WITH (NOLOCK)
+		ORDER BY %s
+	`, selectExpr, quotedTable, samplePercent, orderBy)
 }
 
 // OracleDB Specific Queries
@@ -1006,6 +1129,14 @@ func OracleMinMaxRowIDQuery(stream types.StreamInterface) string {
 // NextRowIDQuery returns the query to fetch the next max row id
 func NextRowIDQuery(stream types.StreamInterface, ROWID string, chunkSize int64) string {
 	return fmt.Sprintf("SELECT MAX(ROWID),COUNT(*) AS row_count FROM(SELECT ROWID FROM %q.%q WHERE ROWID >= '%s' ORDER BY ROWID FETCH FIRST %d ROWS ONLY)", stream.Namespace(), stream.Name(), ROWID, chunkSize)
+}
+
+// SampleBlockBoundaryQuery returns a query that uses Oracle's SAMPLE BLOCK clause
+// to read a small percentage of data blocks and return sorted ROWIDs. This avoids
+// the full-table sort that NTILE requires, making it safe for tables with billions of rows.
+func SampleBlockBoundaryQuery(stream types.StreamInterface, samplePercent float64) string {
+	return fmt.Sprintf("SELECT ROWID FROM %q.%q SAMPLE BLOCK(%.6f) ORDER BY ROWID",
+		stream.Namespace(), stream.Name(), samplePercent)
 }
 
 // OracleTableRowStatsQuery returns the query to fetch the estimated row count of a table in Oracle
@@ -1134,6 +1265,13 @@ func SQLFilter(stream types.StreamInterface, driver string, thresholdFilter stri
 		return "", fmt.Errorf("failed to parse stream filter: %s", err)
 	}
 
+	formatFilterBoolValue := func(driverType constants.DriverType, value bool) string {
+		if driverType == constants.MSSQL {
+			return utils.Ternary(value, "1", "0").(string)
+		}
+		return utils.Ternary(value, "TRUE", "FALSE").(string)
+	}
+
 	// buildCondition builds the SQL condition for a single filter condition.
 	buildCondition := func(cond types.FilterCondition) (string, error) {
 		quotedColumn := QuoteIdentifier(cond.Column, driverType)
@@ -1179,6 +1317,8 @@ func SQLFilter(stream types.StreamInterface, driver string, thresholdFilter stri
 				if err != nil && !booleanValue {
 					escaped := strings.ReplaceAll(value, "'", "''")
 					value = fmt.Sprintf("'%s'", escaped)
+				} else if booleanValue {
+					value = formatFilterBoolValue(driverType, strings.EqualFold(value, "true"))
 				}
 			}
 
@@ -1207,8 +1347,7 @@ func SQLFilter(stream types.StreamInterface, driver string, thresholdFilter stri
 			}
 
 		case bool:
-			// SQL standard boolean
-			valueSQL = utils.Ternary(v, "TRUE", "FALSE").(string)
+			valueSQL = formatFilterBoolValue(driverType, v)
 		case int:
 			valueSQL = strconv.Itoa(v)
 		case int64:
