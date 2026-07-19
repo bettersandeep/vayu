@@ -105,7 +105,10 @@ const PostgresUISchema = `{
       },
       "update_method": {
         "ui:widget": "radio",
-        "ui:grid": [{ "replication_slot": 12, "initial_wait_time": 12}, { "publication": 12 }],
+        "ui:grid": [{ "replication_slot": 12, "initial_wait_time": 12}, { "publication": 12, "create_slot_if_missing": 12 }],
+        "create_slot_if_missing": {
+          "ui:widget": "boolean"
+        },
         "ui:options": {
           "title": false,
           "description": false
