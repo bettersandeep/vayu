@@ -45,6 +45,22 @@ func (p *Postgres) ChangeStreamConfig() (bool, bool, bool) {
 }
 
 func (p *Postgres) PreCDC(ctx context.Context, streams []types.StreamInterface) error {
+	// Deferred slot creation: create the configured slot on the first job run
+	// (or after it was dropped) rather than at source validation, so WAL
+	// retention only starts when a job actually consumes the slot. Idempotent.
+	if p.cdcConfig.CreateSlotIfMissing {
+		exists, err := doesReplicationSlotExists(ctx, p.client, p.cdcConfig.ReplicationSlot, p.cdcConfig.Publication, p.config.Database)
+		if err != nil && !strings.Contains(err.Error(), "sql: no rows in result set") {
+			return fmt.Errorf("failed to check replication slot '%s': %s", p.cdcConfig.ReplicationSlot, err)
+		}
+		if !exists {
+			if err := p.createReplicationSlot(ctx, p.client, &p.cdcConfig); err != nil {
+				return err
+			}
+			logger.Infof("created replication slot '%s' at job start (plugin pgoutput)", p.cdcConfig.ReplicationSlot)
+		}
+	}
+
 	slot, err := waljs.GetSlotPosition(ctx, p.client, p.cdcConfig.ReplicationSlot)
 	if err != nil {
 		return fmt.Errorf("failed to get slot position: %s", err)
@@ -241,9 +257,10 @@ func mapSlotDropError(err error, slotName string) error {
 	return fmt.Errorf("failed to drop replication slot '%s': %s", slotName, err)
 }
 
-// createReplicationSlot creates a pgoutput logical replication slot after
-// verifying the configured publication exists.
-func (p *Postgres) createReplicationSlot(ctx context.Context, conn *sqlx.DB, cdc *CDC) error {
+// validateSlotCreationPrereqs checks everything required to create a pgoutput
+// slot without creating it, so source validation (`check`) can confirm a slot
+// is creatable while deferring the actual creation to the first job run.
+func (p *Postgres) validateSlotCreationPrereqs(ctx context.Context, conn *sqlx.DB, cdc *CDC) error {
 	publications, err := listPublications(ctx, conn)
 	if err != nil {
 		return fmt.Errorf("failed to list publications: %s", err)
@@ -254,6 +271,15 @@ func (p *Postgres) createReplicationSlot(ctx context.Context, conn *sqlx.DB, cdc
 	}
 	if !slices.Contains(publications, cdc.Publication) {
 		return fmt.Errorf("publication '%s' not found; %s", cdc.Publication, hint)
+	}
+	return nil
+}
+
+// createReplicationSlot creates a pgoutput logical replication slot after
+// verifying the configured publication exists.
+func (p *Postgres) createReplicationSlot(ctx context.Context, conn *sqlx.DB, cdc *CDC) error {
+	if err := p.validateSlotCreationPrereqs(ctx, conn, cdc); err != nil {
+		return err
 	}
 
 	if _, err := conn.ExecContext(ctx, `SELECT pg_create_logical_replication_slot($1, 'pgoutput')`, cdc.ReplicationSlot); err != nil {

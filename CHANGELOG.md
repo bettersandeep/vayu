@@ -3,6 +3,15 @@
 All notable vayu-fork changes are documented here. Format based on
 [Keep a Changelog](https://keepachangelog.com/); versions follow `vayu-<X.Y.Z>+olake<base>`.
 
+## [Unreleased]
+
+### Changed
+- Replication-slot creation is deferred from source validation to the first job run.
+  `check` now validates that the configured slot is creatable (connectivity, publication
+  exists) and reports that it will be created when a job starts, but does not create it.
+  The slot is created idempotently in PreCDC on the first job run, and recreated if it was
+  dropped between runs. This avoids starting WAL retention on a slot that no job consumes.
+
 ## [vayu-0.1.0+olake0.8.2] - 2026-07-19
 
 First tagged release of the vayu fork (based on upstream olake `v0.8.2`).

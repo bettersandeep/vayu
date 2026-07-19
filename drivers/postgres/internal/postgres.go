@@ -170,16 +170,17 @@ func (p *Postgres) Setup(ctx context.Context) error {
 
 		if !exists {
 			if !cdc.CreateSlotIfMissing {
-				return fmt.Errorf("replication slot '%s' does not exist in the current database '%s'", cdc.ReplicationSlot, p.config.Database)
+				return fmt.Errorf("replication slot '%s' does not exist in the current database '%s'; enable 'create_slot_if_missing' or create it manually", cdc.ReplicationSlot, p.config.Database)
 			}
-			if err := p.createReplicationSlot(ctx, pgClient, cdc); err != nil {
+			// Deferred creation: validate that the slot is creatable, but do not
+			// create it here. Creating at source validation would start WAL
+			// retention on a slot that may never be consumed by a job. The slot
+			// is created on the first job run (PreCDC), which is idempotent and
+			// also recreates it if it was dropped between runs.
+			if err := p.validateSlotCreationPrereqs(ctx, pgClient, cdc); err != nil {
 				return err
 			}
-			// re-run the standard validation against the freshly created slot
-			if _, err := doesReplicationSlotExists(ctx, pgClient, cdc.ReplicationSlot, cdc.Publication, p.config.Database); err != nil {
-				return fmt.Errorf("failed to validate cdc configuration for slot %s: %s", cdc.ReplicationSlot, err)
-			}
-			p.warnings = append(p.warnings, fmt.Sprintf("replication slot '%s' did not exist and was created (plugin pgoutput). WAL retention starts now; delete the slot if you do not create a job.", cdc.ReplicationSlot))
+			p.warnings = append(p.warnings, fmt.Sprintf("replication slot '%s' does not exist yet; it will be created automatically when a job first runs. No WAL is retained until then.", cdc.ReplicationSlot))
 		}
 		// no use of it if check not being called while sync run
 		p.CDCSupport = true

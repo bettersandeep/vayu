@@ -7,9 +7,11 @@ This document tracks what the fork adds on top of upstream; the base OLake docs 
 
 ## Custom features
 
-- **Optional replication-slot creation** - `check` can create the configured Postgres logical
-  replication slot when missing (`create_slot_if_missing`), and lists available publications.
-  It never creates publications.
+- **Optional replication-slot creation (deferred)** - with `create_slot_if_missing`, the slot is
+  created on the first job run rather than at source validation, so WAL retention only starts when
+  a job actually consumes it. `check` validates that the slot is creatable (publication exists) and
+  reports that it will be created at job start; PreCDC creates it idempotently and recreates it if
+  it was dropped between runs. Publications are listed but never created.
 - **Idempotent slot drop** - `check --drop-replication-slot` drops the configured slot; safe to
   re-run.
 - **CDC UI schema** - renders the `create_slot_if_missing` checkbox in the Postgres CDC config.
