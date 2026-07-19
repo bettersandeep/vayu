@@ -7,7 +7,7 @@ RUN --mount=type=cache,target=/root/.m2/repository \
     mvn clean package -Dmaven.test.skip=true
 
 # Go Build Stage
-FROM golang:1.25.11-bookworm AS builder
+FROM golang:1.25.12-bookworm AS builder
 
 WORKDIR /home/app
 COPY . .
