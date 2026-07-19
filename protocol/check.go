@@ -3,6 +3,7 @@ package protocol
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/datazip-inc/olake/destination"
 	"github.com/datazip-inc/olake/types"
@@ -65,6 +66,11 @@ var checkCmd = &cobra.Command{
 		if err != nil {
 			message.ConnectionStatus.Message = err.Error()
 			message.ConnectionStatus.Status = types.ConnectionFailed
+		} else if configPath != "not-set" {
+			// surface non-fatal driver warnings (e.g. auto-created replication slot) on success
+			if warnings := connector.Warnings(); len(warnings) > 0 {
+				message.ConnectionStatus.Message = strings.Join(warnings, "; ")
+			}
 		}
 		logger.Info(message)
 	},

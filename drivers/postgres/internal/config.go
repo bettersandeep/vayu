@@ -33,6 +33,8 @@ type CDC struct {
 	InitialWaitTime int `json:"initial_wait_time"`
 	// Publications used when OutputPlugin is pgoutput
 	Publication string `json:"publication"`
+	// Create the replication slot (pgoutput) during check if it does not exist
+	CreateSlotIfMissing bool `json:"create_slot_if_missing"`
 }
 
 func (c *Config) Validate() error {

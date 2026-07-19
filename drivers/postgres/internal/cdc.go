@@ -3,7 +3,10 @@ package driver
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/datazip-inc/olake/constants"
@@ -13,6 +16,7 @@ import (
 	"github.com/datazip-inc/olake/utils"
 	"github.com/datazip-inc/olake/utils/logger"
 	"github.com/jackc/pglogrepl"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jmoiron/sqlx"
 )
 
@@ -199,6 +203,65 @@ func (p *Postgres) PostCDC(ctx context.Context, _ int) error {
 		p.state.SetGlobal(waljs.WALState{LSN: finalLSN})
 		return nil
 	}
+}
+
+func listPublications(ctx context.Context, conn *sqlx.DB) ([]string, error) {
+	var publications []string
+	err := conn.SelectContext(ctx, &publications, `SELECT pubname FROM pg_publication ORDER BY pubname`)
+	return publications, err
+}
+
+// publicationsHint tells the user what publications exist; OLake only lists
+// publications, it never creates or suggests SQL for them.
+func publicationsHint(database string, publications []string) string {
+	if len(publications) == 0 {
+		return "no publication exists on this database"
+	}
+	return fmt.Sprintf("available publications on %s: [%s]", database, strings.Join(publications, ", "))
+}
+
+// mapSlotCreateError translates pg_create_logical_replication_slot SQLSTATEs
+// into actionable messages.
+func mapSlotCreateError(err error, slotName string) error {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		switch pgErr.Code {
+		case "42501": // insufficient_privilege
+			return fmt.Errorf("failed to create replication slot '%s': user lacks the REPLICATION attribute (on RDS/Aurora grant the rds_replication role): %s", slotName, pgErr.Message)
+		case "53400": // configuration_limit_exceeded
+			return fmt.Errorf("failed to create replication slot '%s': all replication slots are in use; drop an unused slot or raise max_replication_slots: %s", slotName, pgErr.Message)
+		case "55000": // object_not_in_prerequisite_state
+			return fmt.Errorf("failed to create replication slot '%s': logical decoding requires wal_level=logical; update postgresql.conf and restart the server: %s", slotName, pgErr.Message)
+		}
+	}
+	return fmt.Errorf("failed to create replication slot '%s': %s", slotName, err)
+}
+
+// createReplicationSlot creates a pgoutput logical replication slot after
+// verifying the configured publication exists.
+func (p *Postgres) createReplicationSlot(ctx context.Context, conn *sqlx.DB, cdc *CDC) error {
+	publications, err := listPublications(ctx, conn)
+	if err != nil {
+		return fmt.Errorf("failed to list publications: %s", err)
+	}
+	hint := publicationsHint(p.config.Database, publications)
+	if cdc.Publication == "" {
+		return fmt.Errorf("publication required for pgoutput slot creation; %s", hint)
+	}
+	if !slices.Contains(publications, cdc.Publication) {
+		return fmt.Errorf("publication '%s' not found; %s", cdc.Publication, hint)
+	}
+
+	if _, err := conn.ExecContext(ctx, `SELECT pg_create_logical_replication_slot($1, 'pgoutput')`, cdc.ReplicationSlot); err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "42710" { // duplicate_object: lost a concurrent creation race, slot exists now
+			logger.Infof("replication slot '%s' was created concurrently, treating as existing", cdc.ReplicationSlot)
+			return nil
+		}
+		return mapSlotCreateError(err, cdc.ReplicationSlot)
+	}
+	logger.Infof("created replication slot '%s' with plugin pgoutput", cdc.ReplicationSlot)
+	return nil
 }
 
 func doesReplicationSlotExists(ctx context.Context, conn *sqlx.DB, slotName string, publication string, database string) (bool, error) {

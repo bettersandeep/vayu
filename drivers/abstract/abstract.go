@@ -138,6 +138,15 @@ func (a *AbstractDriver) Setup(ctx context.Context) error {
 	return a.driver.Setup(ctx)
 }
 
+// Warnings forwards non-fatal notices from drivers that collect them during
+// Setup (optional interface); returns nil for drivers that don't.
+func (a *AbstractDriver) Warnings() []string {
+	if warner, ok := a.driver.(interface{ Warnings() []string }); ok {
+		return warner.Warnings()
+	}
+	return nil
+}
+
 func (a *AbstractDriver) ClearState(streams []types.StreamInterface) (*types.State, error) {
 	if a.state == nil {
 		return &types.State{}, nil

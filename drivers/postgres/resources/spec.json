@@ -172,12 +172,19 @@
                         "replication_slot": {
                             "type": "string",
                             "title": "Replication Slot",
-                            "description": "Slot to retain WAL logs for consistent replication"
+                            "description": "Slot to retain WAL logs for consistent replication",
+                            "default": "olake_slot"
                         },
                         "publication": {
                             "type": "string",
                             "title": "Publication",
                             "description": "Publication defines which tables need to be consumed"
+                        },
+                        "create_slot_if_missing": {
+                            "type": "boolean",
+                            "title": "Create replication slot if missing",
+                            "description": "Create the replication slot during connection test if it does not exist. Slot creation uses the pgoutput plugin and requires an existing publication. Warning: once the slot exists, PostgreSQL retains WAL for it until consumed or dropped - delete the slot if you do not create a job, or WAL will accumulate on the source.",
+                            "default": false
                         }
                     },
                     "required": [

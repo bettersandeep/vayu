@@ -71,6 +71,13 @@ type Postgres struct {
 	replicator waljs.Replicator
 	state      *types.State // reference to globally present state
 	streams    []types.StreamInterface
+	warnings   []string // non-fatal notices surfaced on check success
+}
+
+// Warnings reports non-fatal notices collected during Setup (e.g. a
+// replication slot that was auto-created). Forwarded by AbstractDriver.
+func (p *Postgres) Warnings() []string {
+	return p.warnings
 }
 
 func (p *Postgres) CDCSupported() bool {
@@ -144,15 +151,23 @@ func (p *Postgres) Setup(ctx context.Context) error {
 		logger.Infof("CDC initial wait time set to: %d", cdc.InitialWaitTime)
 
 		exists, err := doesReplicationSlotExists(ctx, pgClient, cdc.ReplicationSlot, cdc.Publication, p.config.Database)
-		if err != nil {
-			if strings.Contains(err.Error(), "sql: no rows in result set") {
-				err = fmt.Errorf("no record found")
-			}
+		// a missing slot surfaces as "sql: no rows in result set"; every other error is fatal
+		if err != nil && !strings.Contains(err.Error(), "sql: no rows in result set") {
 			return fmt.Errorf("failed to validate cdc configuration for slot %s: %s", cdc.ReplicationSlot, err)
 		}
 
 		if !exists {
-			return fmt.Errorf("replication slot '%s' does not exist in the current database '%s'", cdc.ReplicationSlot, p.config.Database)
+			if !cdc.CreateSlotIfMissing {
+				return fmt.Errorf("replication slot '%s' does not exist in the current database '%s'", cdc.ReplicationSlot, p.config.Database)
+			}
+			if err := p.createReplicationSlot(ctx, pgClient, cdc); err != nil {
+				return err
+			}
+			// re-run the standard validation against the freshly created slot
+			if _, err := doesReplicationSlotExists(ctx, pgClient, cdc.ReplicationSlot, cdc.Publication, p.config.Database); err != nil {
+				return fmt.Errorf("failed to validate cdc configuration for slot %s: %s", cdc.ReplicationSlot, err)
+			}
+			p.warnings = append(p.warnings, fmt.Sprintf("replication slot '%s' did not exist and was created (plugin pgoutput). WAL retention starts now; delete the slot if you do not create a job.", cdc.ReplicationSlot))
 		}
 		// no use of it if check not being called while sync run
 		p.CDCSupport = true
