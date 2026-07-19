@@ -150,7 +150,11 @@ func mergeCatalogs(oldCatalog, newCatalog *Catalog) *Catalog {
 			newStream.Stream.CursorField = oldStream.Stream.CursorField
 			newStream.Stream.DestinationDatabase = oldStream.Stream.DestinationDatabase
 			newStream.Stream.DestinationTable = oldStream.Stream.DestinationTable
-			newStream.Stream.SourceDefinedPrimaryKey = oldStream.Stream.SourceDefinedPrimaryKey
+			// SourceDefinedPrimaryKey is intentionally NOT preserved: it must
+			// reflect the fresh discover so PKs mis-detected by older driver
+			// versions (information_schema.key_column_usage included FK/UNIQUE
+			// columns) self-correct. Key stability for _olake_id is carried by
+			// the user-set DestinationKeyColumns override below.
 			newStream.Stream.DestinationKeyColumns = oldStream.Stream.DestinationKeyColumns
 			return nil
 		}
