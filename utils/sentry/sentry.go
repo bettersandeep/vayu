@@ -34,7 +34,6 @@ func Init() {
 
 	err := sentry.Init(sentry.ClientOptions{
 		Dsn:              dsn,
-		Environment:      os.Getenv("SENTRY_ENVIRONMENT"),
 		Release:          os.Getenv("DRIVER_VERSION"),
 		AttachStacktrace: true,
 		TracesSampleRate: 0,
