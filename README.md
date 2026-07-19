@@ -1,3 +1,10 @@
+> ### 🌀 Vayu fork
+> A customized fork of **[datazip-inc/olake](https://github.com/datazip-inc/olake)**, based on upstream **v0.8.2**.
+> Adds Postgres replication-slot management, CDC self-healing reconciliation, and Sentry instrumentation.
+> See **[VAYU.md](./VAYU.md)** for fork details and **[CHANGELOG.md](./CHANGELOG.md)** for the release history.
+> The upstream README follows below, unchanged.
+
+---
 
 <h1 align="center" style="border-bottom: none">
     <a href="https://datazip.io/olake" target="_blank">
@@ -36,11 +43,11 @@
 </p>
 
 > [!NOTE]
-> 🎉 **OLake Fusion is now live!** — Automate your Apache Iceberg Table Maintenance. Check it out here → [github.com/datazip-inc/olake-fusion](https://github.com/datazip-inc/olake-fusion) 🎉
+> 🎉 **OLake Fusion is now live!** - Automate your Apache Iceberg Table Maintenance. Check it out here → [github.com/datazip-inc/olake-fusion](https://github.com/datazip-inc/olake-fusion) 🎉
 
-## OLake Go — Super-fast Sync to Apache Iceberg
+## OLake Go - Super-fast Sync to Apache Iceberg
 
-**OLake Go** supports replication from **transactional databases** such as **PostgreSQL, MySQL, MongoDB, Oracle, DB2, and MSSQL**, **event-streaming systems like Apache Kafka** and **Object-store like S3**, into open data lakehouse formats such as **Apache Iceberg** or **Plain Parquet** — delivering blazing-fast performance with minimal infrastructure cost.
+**OLake Go** supports replication from **transactional databases** such as **PostgreSQL, MySQL, MongoDB, Oracle, DB2, and MSSQL**, **event-streaming systems like Apache Kafka** and **Object-store like S3**, into open data lakehouse formats such as **Apache Iceberg** or **Plain Parquet** - delivering blazing-fast performance with minimal infrastructure cost.
 
 <h1 align="center" style="border-bottom: none">
     <a href="https://datazip.io/olake" target="_blank">
