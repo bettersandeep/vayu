@@ -1,4 +1,12 @@
-# Build Stage
+# Java Build Stage — builds the Iceberg JAR inside Docker (no local Maven/Java required)
+FROM maven:3.9-eclipse-temurin-17 AS java-builder
+
+WORKDIR /java-src
+COPY destination/iceberg/olake-iceberg-java-writer .
+RUN --mount=type=cache,target=/root/.m2/repository \
+    mvn clean package -Dmaven.test.skip=true
+
+# Go Build Stage
 FROM golang:1.25.12-bookworm AS builder
 
 WORKDIR /home/app
@@ -34,7 +42,6 @@ fi
 # Final Runtime Stage Base
 FROM debian:bookworm-slim AS runtime-base-stage
 
-# Install runtime dependencies
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
     openjdk-17-jre-headless \
@@ -44,19 +51,12 @@ RUN apt-get update && \
     libcrypt1 \
     && rm -rf /var/lib/apt/lists/*
 
-# Driver metadata
 ARG DRIVER_VERSION=dev
 ARG DRIVER_NAME=olake
 
-# Copy the binary from the build stage
 COPY --from=builder /olake /home/olake
-
-# Sets the version of olake in ENV 
 ENV DRIVER_VERSION=${DRIVER_VERSION}
-
-# Copy the pre-built JAR file from Maven
-# First try to copy from the source location (works after Maven build)
-COPY destination/iceberg/olake-iceberg-java-writer/target/olake-iceberg-java-writer-0.0.1-SNAPSHOT.jar /home/olake-iceberg-java-writer.jar
+COPY --from=java-builder /java-src/target/olake-iceberg-java-writer-0.0.1-SNAPSHOT.jar /home/olake-iceberg-java-writer.jar
 
 # Copy driver and destination spec files
 COPY --from=builder /home/app/drivers/${DRIVER_NAME}/resources/spec.json /drivers/${DRIVER_NAME}/resources/spec.json

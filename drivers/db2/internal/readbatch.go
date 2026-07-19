@@ -36,6 +36,7 @@ import (
 	"github.com/datazip-inc/olake/types"
 	"github.com/datazip-inc/olake/utils"
 	"github.com/datazip-inc/olake/utils/logger"
+	sentryutil "github.com/datazip-inc/olake/utils/sentry"
 	"github.com/datazip-inc/olake/utils/typeutils"
 	goibmdb "github.com/ibmdb/go_ibm_db"
 )
@@ -187,6 +188,7 @@ func (d *DB2) readBatchConcurrent(ctx context.Context, query string, args []any,
 			defer func() {
 				if r := recover(); r != nil {
 					err = fmt.Errorf("readBatchConcurrent producer: panic: %v", r)
+					sentryutil.CaptureError(err, nil)
 				}
 			}()
 			defer close(batchCh)
@@ -220,6 +222,7 @@ func (d *DB2) readBatchConcurrent(ctx context.Context, query string, args []any,
 			defer func() {
 				if r := recover(); r != nil {
 					err = fmt.Errorf("readBatchConcurrent consumer: panic: %v", r)
+					sentryutil.CaptureError(err, nil)
 				}
 			}()
 			for batch := range batchCh {

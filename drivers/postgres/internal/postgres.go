@@ -3,6 +3,7 @@ package driver
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"net"
 	"strings"
@@ -71,34 +72,43 @@ type Postgres struct {
 	replicator waljs.Replicator
 	state      *types.State // reference to globally present state
 	streams    []types.StreamInterface
+	warnings   []string // non-fatal notices surfaced on check success
+}
+
+// Warnings reports non-fatal notices collected during Setup (e.g. a
+// replication slot that was auto-created). Forwarded by AbstractDriver.
+func (p *Postgres) Warnings() []string {
+	return p.warnings
 }
 
 func (p *Postgres) CDCSupported() bool {
 	return p.CDCSupport
 }
 
-func (p *Postgres) Setup(ctx context.Context) error {
+// connect validates the config, sets up the optional SSH tunnel and returns a
+// pinged sqlx client. The caller owns the context deadline.
+func (p *Postgres) connect(ctx context.Context) (*sqlx.DB, error) {
 	err := p.config.Validate()
 	if err != nil {
-		return fmt.Errorf("failed to validate config: %s", err)
+		return nil, fmt.Errorf("failed to validate config: %s", err)
 	}
 
 	if p.config.SSHConfig != nil && p.config.SSHConfig.Host != "" {
 		logger.Info("Found SSH Configuration")
 		p.sshClient, err = p.config.SSHConfig.SetupSSHConnection()
 		if err != nil {
-			return fmt.Errorf("failed to setup SSH connection: %s", err)
+			return nil, fmt.Errorf("failed to setup SSH connection: %s", err)
 		}
 	}
 
 	var db *sql.DB
 	pgCfg, err := pgx.ParseConfig(p.config.Connection.String())
 	if err != nil {
-		return fmt.Errorf("failed to parse postgres connection string: %s", err)
+		return nil, fmt.Errorf("failed to parse postgres connection string: %s", err)
 	}
 	tlsConfig, err := p.config.buildTLSConfig()
 	if err != nil {
-		return fmt.Errorf("failed to build tls config: %s", err)
+		return nil, fmt.Errorf("failed to build tls config: %s", err)
 	}
 	if tlsConfig != nil {
 		pgCfg.TLSConfig = tlsConfig
@@ -117,13 +127,22 @@ func (p *Postgres) Setup(ctx context.Context) error {
 	sqlxDB := sqlx.NewDb(db, "pgx")
 	sqlxDB.SetMaxOpenConns(p.config.MaxThreads)
 	pgClient := sqlxDB.Unsafe()
-	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
-	defer cancel()
 
 	// force a connection and test that it worked
 	err = pgClient.PingContext(ctx)
 	if err != nil {
-		return fmt.Errorf("failed to ping database: %s", err)
+		return nil, fmt.Errorf("failed to ping database: %s", err)
+	}
+	return pgClient, nil
+}
+
+func (p *Postgres) Setup(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+
+	pgClient, err := p.connect(ctx)
+	if err != nil {
+		return err
 	}
 	// TODO: correct cdc setup
 	found, _ := utils.IsOfType(p.config.UpdateMethod, "replication_slot")
@@ -144,15 +163,23 @@ func (p *Postgres) Setup(ctx context.Context) error {
 		logger.Infof("CDC initial wait time set to: %d", cdc.InitialWaitTime)
 
 		exists, err := doesReplicationSlotExists(ctx, pgClient, cdc.ReplicationSlot, cdc.Publication, p.config.Database)
-		if err != nil {
-			if strings.Contains(err.Error(), "sql: no rows in result set") {
-				err = fmt.Errorf("no record found")
-			}
+		// a missing slot surfaces as "sql: no rows in result set"; every other error is fatal
+		if err != nil && !strings.Contains(err.Error(), "sql: no rows in result set") {
 			return fmt.Errorf("failed to validate cdc configuration for slot %s: %s", cdc.ReplicationSlot, err)
 		}
 
 		if !exists {
-			return fmt.Errorf("replication slot '%s' does not exist in the current database '%s'", cdc.ReplicationSlot, p.config.Database)
+			if !cdc.CreateSlotIfMissing {
+				return fmt.Errorf("replication slot '%s' does not exist in the current database '%s'", cdc.ReplicationSlot, p.config.Database)
+			}
+			if err := p.createReplicationSlot(ctx, pgClient, cdc); err != nil {
+				return err
+			}
+			// re-run the standard validation against the freshly created slot
+			if _, err := doesReplicationSlotExists(ctx, pgClient, cdc.ReplicationSlot, cdc.Publication, p.config.Database); err != nil {
+				return fmt.Errorf("failed to validate cdc configuration for slot %s: %s", cdc.ReplicationSlot, err)
+			}
+			p.warnings = append(p.warnings, fmt.Sprintf("replication slot '%s' did not exist and was created (plugin pgoutput). WAL retention starts now; delete the slot if you do not create a job.", cdc.ReplicationSlot))
 		}
 		// no use of it if check not being called while sync run
 		p.CDCSupport = true
@@ -162,6 +189,52 @@ func (p *Postgres) Setup(ctx context.Context) error {
 	}
 	p.client = pgClient
 	p.config.RetryCount = utils.Ternary(p.config.RetryCount <= 0, 1, p.config.RetryCount+1).(int)
+	return nil
+}
+
+// DropReplicationSlot idempotently drops the configured replication slot.
+// Non-CDC sources and already-absent slots are no-op successes; an active
+// slot is refused (never terminated). Invoked via `check --drop-replication-slot`.
+func (p *Postgres) DropReplicationSlot(ctx context.Context) error {
+	found, _ := utils.IsOfType(p.config.UpdateMethod, "replication_slot")
+	if !found {
+		p.warnings = append(p.warnings, "source is not configured for CDC; no replication slot to drop")
+		return nil
+	}
+	cdc := &CDC{}
+	if err := utils.Unmarshal(p.config.UpdateMethod, cdc); err != nil {
+		return err
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+
+	pgClient, err := p.connect(ctx)
+	if err != nil {
+		return err
+	}
+	p.client = pgClient // so CloseConnection cleans up
+
+	var slot struct {
+		Active    bool          `db:"active"`
+		ActivePID sql.NullInt64 `db:"active_pid"`
+	}
+	err = pgClient.GetContext(ctx, &slot, `SELECT active, active_pid FROM pg_replication_slots WHERE slot_name = $1 AND database = current_database()`, cdc.ReplicationSlot)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			p.warnings = append(p.warnings, fmt.Sprintf("replication slot '%s' does not exist; nothing to drop", cdc.ReplicationSlot))
+			return nil
+		}
+		return fmt.Errorf("failed to look up replication slot '%s': %s", cdc.ReplicationSlot, err)
+	}
+	if slot.Active {
+		return fmt.Errorf("replication slot '%s' is in use by pid %d - cancel running syncs and retry", cdc.ReplicationSlot, slot.ActivePID.Int64)
+	}
+
+	if _, err := pgClient.ExecContext(ctx, `SELECT pg_drop_replication_slot($1)`, cdc.ReplicationSlot); err != nil {
+		return mapSlotDropError(err, cdc.ReplicationSlot)
+	}
+	logger.Infof("dropped replication slot '%s'", cdc.ReplicationSlot)
 	return nil
 }
 

@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/datazip-inc/olake/constants"
+	sentryutil "github.com/datazip-inc/olake/utils/sentry"
 	"github.com/rs/zerolog"
 	"github.com/spf13/viper"
 	"gopkg.in/natefinch/lumberjack.v2"
@@ -55,12 +56,14 @@ func Error(v ...interface{}) {
 
 // Fatal writes record into os.stdout with log level ERROR and exits
 func Fatal(v ...interface{}) {
+	sentryutil.CaptureAndFlush(fmt.Errorf("%s", v...), nil)
 	logger.Fatal().Msgf("%s", v...)
 	os.Exit(1)
 }
 
 // Fatal writes record into os.stdout with log level ERROR
 func Fatalf(format string, v ...interface{}) {
+	sentryutil.CaptureAndFlush(fmt.Errorf(format, v...), nil)
 	logger.Fatal().Msgf(format, v...)
 	os.Exit(1)
 }
@@ -249,7 +252,8 @@ type ProcessOutputReader struct {
 	readinessPattern *regexp.Regexp
 	readinessCh      chan struct{}
 	readinessOnce    sync.Once
-	errorLines       sync.Map // map[string]string → procKey -> first error line
+	errorLines       sync.Map      // map[string]string → procKey -> first error line
+	doneCh           chan struct{} // closed when StartReading goroutine finishes draining
 }
 
 // NewProcessOutputReader creates a new ProcessOutputReader for a given process
@@ -267,6 +271,7 @@ func NewProcessLogger(name string, isError bool) (*ProcessOutputReader, *os.File
 		IsError: isError,
 		reader:  bufio.NewScanner(r),
 		closeFn: r.Close,
+		doneCh:  make(chan struct{}),
 	}
 
 	return reader, w, nil
@@ -281,6 +286,7 @@ func (p *ProcessOutputReader) StartReading() {
 
 	go func() {
 		defer p.Close()
+		defer close(p.doneCh) // signal that all lines have been processed
 		// Track if we're in an error stack trace
 		inStackTrace := false
 
@@ -340,8 +346,10 @@ func SetupProcessLogger(processName string) (*ProcessOutputReader, *ProcessOutpu
 		return nil, nil, nil, nil, fmt.Errorf("failed to create stdout reader: %s", err)
 	}
 
-	// Setup stderr reader
-	stderrReader, stderrWriter, err := NewProcessLogger(processName, true)
+	// Setup stderr reader — pass false so only lines matching errorLinePattern are
+	// logged as errors. isError=true would make every stderr line an error, including
+	// JVM informational output like "Picked up JAVA_TOOL_OPTIONS: -Xmx11g".
+	stderrReader, stderrWriter, err := NewProcessLogger(processName, false)
 	if err != nil {
 		stdoutReader.Close()
 		if stdoutWriter != nil {
@@ -445,7 +453,16 @@ func SetupAndStartProcess(processName string, cmd *exec.Cmd) error {
 		if cmd.Process != nil {
 			_ = cmd.Process.Kill()
 		}
-		// Include captured error tail from stderr only
+		// Wait for the stderr reader goroutine to drain the pipe so that error
+		// lines written by the process (e.g. bind exception) are stored before
+		// we read them. Without this wait, getFirstErrorLine races the goroutine
+		// and returns "" or the wrong line, hiding the real cause.
+		drainCtx, drainCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer drainCancel()
+		select {
+		case <-stderrReader.doneCh:
+		case <-drainCtx.Done():
+		}
 		stderrTail := getFirstErrorLine(processName)
 		if stderrTail == "" {
 			return fmt.Errorf("failed to start iceberg writer: %s", e)
@@ -455,6 +472,12 @@ func SetupAndStartProcess(processName string, cmd *exec.Cmd) error {
 		close(done)
 		if cmd.Process != nil {
 			_ = cmd.Process.Kill()
+		}
+		drainCtx, drainCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer drainCancel()
+		select {
+		case <-stderrReader.doneCh:
+		case <-drainCtx.Done():
 		}
 		stderrTail := getFirstErrorLine(processName)
 		if stderrTail == "" {

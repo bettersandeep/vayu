@@ -30,7 +30,7 @@ func NewChangeFilter(typeConverter func(value interface{}, columnType string) (i
 	return filter
 }
 
-func (c ChangeFilter) FilterWalJsChange(ctx context.Context, change []byte, OnFiltered abstract.CDCMsgFn) (*pglogrepl.LSN, int, error) {
+func (c ChangeFilter) FilterWalJsChange(ctx context.Context, change []byte, replayUntil pglogrepl.LSN, OnFiltered abstract.CDCMsgFn) (*pglogrepl.LSN, int, error) {
 	var changes WALMessage
 	if err := json.NewDecoder(bytes.NewReader(change)).Decode(&changes); err != nil {
 		return nil, 0, fmt.Errorf("failed to parse change received from wal logs: %s", err)
@@ -81,6 +81,7 @@ func (c ChangeFilter) FilterWalJsChange(ctx context.Context, change []byte, OnFi
 			Timestamp:    changes.Timestamp.Time,
 			Data:         changesMap,
 			ExtraColumns: map[string]any{CDCLSN: changes.NextLSN},
+			Replayed:     nextLSN <= replayUntil,
 		}); err != nil {
 			return nil, rowsCount, fmt.Errorf("failed to write filtered change: %s", err)
 		}

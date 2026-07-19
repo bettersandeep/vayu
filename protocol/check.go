@@ -3,6 +3,7 @@ package protocol
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/datazip-inc/olake/destination"
 	"github.com/datazip-inc/olake/types"
@@ -19,6 +20,10 @@ var checkCmd = &cobra.Command{
 		// If connector is not set, we are checking the destination
 		if destinationConfigPath == "not-set" && configPath == "not-set" {
 			return fmt.Errorf("no connector config or destination config provided")
+		}
+
+		if dropReplicationSlot && configPath == "not-set" {
+			return fmt.Errorf("--drop-replication-slot requires --config")
 		}
 
 		// check for destination config
@@ -49,6 +54,9 @@ var checkCmd = &cobra.Command{
 			}
 
 			if configPath != "not-set" {
+				if dropReplicationSlot {
+					return connector.DropReplicationSlot(cmd.Context())
+				}
 				return connector.Setup(cmd.Context())
 			}
 
@@ -65,6 +73,11 @@ var checkCmd = &cobra.Command{
 		if err != nil {
 			message.ConnectionStatus.Message = err.Error()
 			message.ConnectionStatus.Status = types.ConnectionFailed
+		} else if configPath != "not-set" {
+			// surface non-fatal driver warnings (e.g. auto-created replication slot) on success
+			if warnings := connector.Warnings(); len(warnings) > 0 {
+				message.ConnectionStatus.Message = strings.Join(warnings, "; ")
+			}
 		}
 		logger.Info(message)
 	},

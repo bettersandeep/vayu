@@ -45,8 +45,8 @@
         "catalog_name": {
           "type": "string",
           "title": "Catalog Name",
-          "pattern": "^[a-z_]+$",
-          "description": "User defined catalog name, if left blank defaults to olake_iceberg. Only lowercase letters and underscores are allowed."
+          "pattern": "^[a-z0-9_]+$",
+          "description": "User defined catalog name, if left blank defaults to olake_iceberg. Only lowercase letters, numbers and underscores are allowed."
         },
         "arrow_writes": {
           "type": "boolean",

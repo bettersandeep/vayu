@@ -37,6 +37,16 @@ type Socket struct {
 	ReplicationSlot string
 	// initialWaitTime is the duration to wait for first wal log catchup before timing out
 	initialWaitTime time.Duration
+	// SystemID and Timeline identify the connected cluster's WAL coordinate
+	// system (from IDENTIFY_SYSTEM); stamped into state and destination
+	// metadata so cursor positions are never compared across instances.
+	SystemID string
+	Timeline int32
+	// ReplayUntil marks a self-heal replay window: records at or below this
+	// position are re-deliveries of data the destination may already hold, so
+	// emitters flag them Replayed and inserts dedupe instead of appending.
+	// Zero means no replay window.
+	ReplayUntil pglogrepl.LSN
 }
 
 // Replicator defines an abstraction over different logical decoding plugins.
@@ -47,7 +57,7 @@ type Replicator interface {
 	StreamChanges(ctx context.Context, db *sqlx.DB, insertFn abstract.CDCMsgFn) error
 }
 
-func NewReplicator(ctx context.Context, config *Config, slot ReplicationSlot, recoveryLSN *pglogrepl.LSN, typeConverter func(value interface{}, columnType string) (interface{}, error)) (Replicator, error) {
+func NewReplicator(ctx context.Context, config *Config, slot ReplicationSlot, typeConverter func(value interface{}, columnType string) (interface{}, error)) (Replicator, error) {
 	// Build PostgreSQL connection config
 	connURL := config.Connection
 	q := connURL.Query()
@@ -96,23 +106,17 @@ func NewReplicator(ctx context.Context, config *Config, slot ReplicationSlot, re
 	logger.Infof("SystemID:%s Timeline:%d XLogPos:%s Database:%s",
 		sysident.SystemID, sysident.Timeline, sysident.XLogPos, sysident.DBName)
 
-	// Use the XLogPos from IdentifySystem as the target WAL position.
-	targetWalPos := sysident.XLogPos
-
-	// For recovery syncs the caller supplies an explicit target LSN; use that instead.
-	if recoveryLSN != nil {
-		targetWalPos = *recoveryLSN
-	}
-
 	// Create and return final connection object
 	socket := &Socket{
 		pgConn:             pgConn,
 		changeFilter:       NewChangeFilter(typeConverter, config.Tables.Array()...),
 		ConfirmedFlushLSN:  slot.LSN,
 		ClientXLogPos:      slot.LSN,
-		CurrentWalPosition: targetWalPos,
+		CurrentWalPosition: sysident.XLogPos,
 		ReplicationSlot:    config.ReplicationSlotName,
 		initialWaitTime:    config.InitialWaitTime,
+		SystemID:           sysident.SystemID,
+		Timeline:           sysident.Timeline,
 	}
 
 	plugin := strings.ToLower(strings.TrimSpace(slot.Plugin))
